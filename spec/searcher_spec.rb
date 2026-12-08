@@ -115,6 +115,124 @@ RSpec.describe AreSearch::Searcher do
     end
 
 
+    describe ".search highlight fallback" do
+        let(:article_model) { Class.new }
+        let(:queries) { [{ query_string: "Rails", fields: [:title] }] }
+        let(:options) { { queries: queries, highlight: { fields: [:title] }, page: 2, per_page: 10 } }
+        let(:index_name) { "test__articles__default" }
+        let(:response) { { "hits" => { "total" => { "value" => 0 }, "hits" => [] } } }
+        let(:breaker_message) do
+            reason = {
+                "type" => "circuit_breaking_exception",
+                "reason" => "[request] Data too large, data for [fetch[hit_fields]] would be [51448/50.2kb], " \
+                    "which is larger than the limit of [16384/16kb]",
+                "bytes_wanted" => 51448,
+                "bytes_limit" => 16384,
+                "durability" => "TRANSIENT",
+            }
+            payload = {
+                "error" => {
+                    "root_cause" => [reason],
+                    "type" => "search_phase_execution_exception",
+                    "reason" => "all shards failed",
+                    "phase" => "query",
+                    "grouped" => true,
+                    "failed_shards" => [{ "shard" => 0, "index" => index_name, "reason" => reason }],
+                },
+                "status" => 429,
+            }
+            "[429] #{JSON.generate(payload)}"
+        end
+        let(:breaker_error) { Elastic::Transport::Transport::Errors::TooManyRequests.new(breaker_message) }
+
+        before do
+            allow(article_model).to receive(:name).and_return("Article")
+            allow(article_model).to receive(:include?).with(AreSearch::Searchable).and_return(true)
+            allow(AreSearch).to receive(:search_failure_mode).and_return(:raise)
+        end
+
+        it "通常のhighlight付き検索ではhighlightを省略しない" do
+            body = described_class.search([article_index_target], **options, dump_body: true)
+            expect(AreSearch::EsAdapter).to receive(:no_validation_search).with(index: index_name, body: body).and_return(response)
+
+            result = described_class.search([article_index_target], **options)
+
+            expect(result.highlight_omitted?).to eq(false)
+        end
+
+        it "request circuit breakerではhighlightだけを除いて再検索し結果に記録する" do
+            body = described_class.search([article_index_target], **options, dump_body: true)
+            retry_body = body.reject { |key, _value| key == :highlight }
+            expect(AreSearch::EsAdapter).to receive(:no_validation_search)
+                .with(index: index_name, body: body).ordered.and_raise(breaker_error)
+            expect(AreSearch.logger).to receive(:warn).with(/retry search without highlight/)
+            expect(AreSearch::EsAdapter).to receive(:no_validation_search)
+                .with(index: index_name, body: retry_body).ordered.and_return(response)
+
+            result = described_class.search([article_index_target], **options)
+
+            expect(result.status).to eq(AreSearch::SearchResult::STATUS_OK)
+            expect(result.highlight_omitted?).to eq(true)
+            expect(result.records.page).to eq(2)
+            expect(result.records.per_page).to eq(10)
+            expect(result.raw_response).to equal(response)
+        end
+
+        it "raw_bodyのStringまたはSymbolのhighlightだけを除き元のbodyを変更しない" do
+            [:highlight, "highlight"].each do |highlight_key|
+                raw_body = { "query" => { "match_all" => {} }, highlight_key => { "fields" => { "title" => {} } } }
+                raw_options = { raw_body: raw_body, page: 2, per_page: 10 }
+                body = described_class.search([article_index_target], **raw_options, dump_body: true)
+                retry_body = body.reject { |key, _value| key == highlight_key }
+                expect(AreSearch::EsAdapter).to receive(:no_validation_search)
+                    .with(index: index_name, body: body).ordered.and_raise(breaker_error)
+                expect(AreSearch::EsAdapter).to receive(:no_validation_search)
+                    .with(index: index_name, body: retry_body).ordered.and_return(response)
+
+                result = described_class.search([article_index_target], **raw_options)
+
+                expect(result.highlight_omitted?).to eq(true)
+                expect(raw_body).to have_key(highlight_key)
+            end
+        end
+
+        it "highlightが無ければ再検索しない" do
+            expect(AreSearch::EsAdapter).to receive(:no_validation_search).once.and_raise(breaker_error)
+
+            expect do
+                described_class.search([article_index_target], queries: queries)
+            end.to raise_error { |error| expect(error).to equal(breaker_error) }
+        end
+
+        it "request circuit breaker以外の429や不正なJSONでは再検索しない" do
+            messages = [
+                breaker_message.gsub("[request]", "[parent]"),
+                breaker_message.gsub("circuit_breaking_exception", "es_rejected_execution_exception"),
+                "[429] invalid JSON",
+                '[429] {"error":{"root_cause":[null]}}',
+            ]
+            messages.each do |message|
+                error = Elastic::Transport::Transport::Errors::TooManyRequests.new(message)
+                expect(AreSearch::EsAdapter).to receive(:no_validation_search).once.and_raise(error)
+
+                expect do
+                    described_class.search([article_index_target], **options)
+                end.to raise_error { |raised_error| expect(raised_error).to equal(error) }
+            end
+        end
+
+        it "再検索も失敗した場合は元の失敗処理に従い3回目の検索を行わない" do
+            allow(AreSearch).to receive(:search_failure_mode).and_return(:empty_result)
+            expect(AreSearch::EsAdapter).to receive(:no_validation_search).twice.and_raise(breaker_error)
+            allow(AreSearch.logger).to receive(:error)
+
+            result = described_class.search([article_index_target], **options)
+
+            expect(result.status).to eq(AreSearch::SearchResult::STATUS_SEARCH_FAIL)
+            expect(result.highlight_omitted?).to eq(false)
+        end
+    end
+
     describe ".search status" do
         around do |example|
             original_search_failure_mode = AreSearch.search_failure_mode

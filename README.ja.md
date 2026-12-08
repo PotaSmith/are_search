@@ -55,7 +55,7 @@ AreSearch では複数の index の同時稼働、sync lock を使用した bulk
 Gemfile に追加します。
 
 ```ruby
-gem "are_search", git: "https://github.com/PotaSmith/are_search.git", tag: "v0.9.7"
+gem "are_search", git: "https://github.com/PotaSmith/are_search.git", tag: "v0.9.8"
 ```
 
 開発中の最新版を直接使う場合は `branch: "main"` を指定できます。

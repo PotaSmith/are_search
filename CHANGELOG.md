@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-08
+
+- highlight付き検索でrequest circuit breakerによる429が発生した場合、highlightを除いて1回再検索する。`SearchResult#highlight_omitted?` を追加。
+
 ## [0.9.7] - 2026-11-24
 
 - Boundary機能を削除。

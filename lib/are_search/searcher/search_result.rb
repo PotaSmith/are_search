@@ -147,7 +147,8 @@ module AreSearch
             hits_count:,
             max_result_window:,
             raw_response: nil,
-            status: STATUS_OK
+            status: STATUS_OK,
+            highlight_omitted: false
         )
             if STATUSES.include?(status) == false
                 raise ArgumentError, "未知の検索結果statusです: #{status.inspect}"
@@ -156,6 +157,7 @@ module AreSearch
             @status = status
             @records_with_hit = records_with_hit
             @raw_response = raw_response
+            @highlight_omitted = highlight_omitted
 
             # これ以降が計算
 
@@ -188,6 +190,11 @@ module AreSearch
             @suggest = {}
             @suggest_words = {}
             build_suggest_results
+        end
+
+        # request circuit breaker によりhighlightを除いて再検索した結果か返す。
+        def highlight_omitted?
+            @highlight_omitted
         end
 
         # 集計名を指定した場合は表示用キーの簡易結果を返し、省略時は内部キーの全体を返す。

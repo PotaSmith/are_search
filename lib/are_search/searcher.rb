@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "json"
+
 module AreSearch
     class IndexTarget
 
@@ -125,7 +127,7 @@ module AreSearch
 
             index = index_targets.map(&:are_search_index_alias_name).join(",")
             # 検索
-            response = AreSearch::EsAdapter.no_validation_search(index: index, body: body)
+            response, highlight_omitted = search_with_highlight_fallback(index, body)
 
             page     = AreSearch::SearcherUtils.resolve_page_default_option(page_opts, 1)
             per_page = AreSearch::SearcherUtils.resolve_page_default_option(per_page_opts, 25)
@@ -137,6 +139,7 @@ module AreSearch
                 page,
                 per_page,
                 max_result_window,
+                highlight_omitted: highlight_omitted,
             )
         rescue AreSearch::InvalidSearchOption, AreSearch::InvalidSearchBody
             raise
@@ -162,6 +165,43 @@ module AreSearch
         end
 
         private
+
+        # request circuit breaker による429の場合だけ、highlightを除いて1回再検索する。
+        def search_with_highlight_fallback(index, body)
+            response = AreSearch::EsAdapter.no_validation_search(index: index, body: body)
+            [response, false]
+        rescue Elastic::Transport::Transport::Errors::TooManyRequests => error
+            raise if body.key?(:highlight) == false && body.key?("highlight") == false
+            raise if request_circuit_breaking_error?(error) == false
+
+            retry_body = body.dup
+            retry_body.delete(:highlight)
+            retry_body.delete("highlight")
+
+            AreSearch.logger.warn "[AreSearch] request circuit breaker: retry search without highlight\n#{error.message}"
+            response = AreSearch::EsAdapter.no_validation_search(index: index, body: retry_body)
+            [response, true]
+        end
+
+        # Rubyクライアントの429例外からroot_causeを読み、request circuit breakerか判定する。
+        def request_circuit_breaking_error?(error)
+            response = JSON.parse(error.message.sub(/\A\[429\]\s*/, ""))
+            return false if response.instance_of?(Hash) == false
+            return false if response["error"].instance_of?(Hash) == false
+
+            root_causes = response["error"]["root_cause"]
+            return false if root_causes.instance_of?(Array) == false
+
+            root_causes.any? do |cause|
+                next false if cause.instance_of?(Hash) == false
+                next false if cause["type"] != "circuit_breaking_exception"
+
+                reason = cause["reason"]
+                reason.instance_of?(String) && reason.start_with?("[request]")
+            end
+        rescue JSON::ParserError
+            false
+        end
 
         # 検索対象 IndexTarget 群で使用できる最小の max_result_window を返す。
         def resolve_max_result_window(index_targets)
@@ -253,7 +293,8 @@ module AreSearch
         #########################################################################
 
         # ES リクエストを実行し、結果復元情報を使って SearchResult を組み立てる
-        def build_result(response, index_to_index_targets, model_relations, page, per_page, max_result_window)
+        def build_result(response, index_to_index_targets, model_relations, page, per_page, max_result_window,
+            highlight_omitted: false)
 
             records = []
             records_with_hit = []
@@ -283,6 +324,7 @@ module AreSearch
                 hits_count:        hits_count,
                 max_result_window: max_result_window,
                 raw_response:      response,
+                highlight_omitted: highlight_omitted,
             )
         end
 

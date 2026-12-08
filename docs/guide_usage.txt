@@ -769,6 +769,13 @@ fields に指定するフィールドは、検索元となるデータの設定�
 
 fields 以外は Elasticsearch の highlighting オプションとして指定する。
 
+Elasticsearch 9.6.0 で追加されたhighlightのメモリ制限への対応として、
+highlight付き検索で HTTP 429 の request circuit breaker が発生した場合は、
+highlight だけを除いて1回再検索する。標準検索と raw_body 検索の両方が対象。
+再検索をログに記録し、成功した場合は result.highlight_omitted? が true になる。
+再検索が例外になった場合は通常の search_failure_mode に従う。
+HTTP 200 の一部shard失敗は、この再検索の対象外。
+
 
 # 15. suggest
 ================================================================
@@ -910,6 +917,14 @@ raw_body検索では page、per_page、build_model_bool を反映した body を
         値は :search_fail
         検索対象 index または MLT の基準indexが存在しない、または
         原因が特定できない検索の失敗
+
+
+highlightの省略有無は以下で判定する。
+
+    result.highlight_omitted?
+
+request circuit breaker によりhighlightを除いた再検索が成功した場合だけ true。
+通常の検索結果、検索失敗、検索パラメータ不正の場合は false。
 
 
 ## 19-2. records
